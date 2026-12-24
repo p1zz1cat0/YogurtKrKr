@@ -1,0 +1,1345 @@
+//
+// Created by LiDon on 2025/9/15.
+// Aligned to libkrkr2.so D3DEmotePlayer architecture:
+// EmotePlayer is a thin shell delegating all animation logic to an owned
+// Player. Binary: D3DEmotePlayerNativeInstance(24b) → EmoteObject(40b) →
+// Player(1496b)
+//
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <stdexcept>
+
+#include "D3DEmoteModule.h"
+#include "EmoteCompatInternal.h"
+#include "EmotePlayer.h"
+#include "LayerIntf.h"
+#include "common/PluginSafety.h"
+#include "../player/PlayerInternal.h"
+#include "../render/PrivateMotionGLL.h"
+#include "../motion/RuntimeSupport.h"
+#include "SeparateLayerAdaptor.h"
+#include "ncbind.hpp"
+#include "tjsDictionary.h"
+#include "telemetry/YoghourtTelemetryClock.h"
+#include "telemetry/YoghourtMotionFrame.h"
+
+#define LOGGER spdlog::get("plugin")
+
+namespace {
+
+    // 慢帧归因探针。
+    //
+    // tickMs（cocos2d drawScene 里的 _scheduler->update）涵盖整个引擎合成，
+    // E-mote 的 progress 与 draw 都通过 BeforeCompletion 的 onPaint 同步派发
+    // 落在里面；尖峰帧 100~440ms 全部记在 tickMs 上，renderMs 恒为 0.05ms。
+    // 累计画像按构造看不见离群帧，3 秒窗平均也会抹平，所以这里按“单次调用
+    // 超过一帧预算”逐次打点，回答“尖峰是 progress 还是 draw”。
+    //
+    // monotonicNs 用 telemetry 的会话级 join key，可以直接和 performance.csv
+    // 的 frame 行对齐（同一个 mach_continuous_time 基准）。
+    // 阈值用 KRKR_EMOTE_SLOW_PHASE_MS 覆盖，<= 0 关闭。
+    class SlowPhaseProbe {
+    public:
+        explicit SlowPhaseProbe(const char *phase) :
+            _phase(phase), _scope(phase), _start(std::chrono::steady_clock::now()) {}
+
+        ~SlowPhaseProbe() {
+            const double thresholdMs = threshold();
+            const double elapsedMs = std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - _start)
+                                         .count();
+            if(thresholdMs <= 0.0 || elapsedMs < thresholdMs) {
+                return;
+            }
+            if(auto logger = spdlog::get("plugin")) {
+                logger->info("sla.slow phase={} ms={:.2f} monotonicNs={}",
+                             _phase, elapsedMs,
+                             yoghourt_telemetry::MonotonicNs());
+            }
+        }
+
+        SlowPhaseProbe(const SlowPhaseProbe &) = delete;
+        SlowPhaseProbe &operator=(const SlowPhaseProbe &) = delete;
+
+    private:
+        static double threshold() {
+            static const double value = motion::detail::slowPhaseThresholdMs(
+                std::getenv("KRKR_EMOTE_SLOW_PHASE_MS"));
+            return value;
+        }
+
+        const char *_phase;
+        yoghourt_telemetry::motion_frame::Scope _scope;
+        std::chrono::steady_clock::time_point _start;
+    };
+
+    enum class EmotePlayMode {
+        None,
+        MotionKey, // _currentfile != nullptr
+        SingleCache, // cache.size()==1 && isMotion
+        MultiCache // composite cache
+    };
+
+    ttstr readMetadataBaseField(const tTJSVariant &module, const ttstr &field) {
+        if(module.Type() != tvtObject) {
+            return {};
+        }
+        iTJSDispatch2 *root = module.AsObjectNoAddRef();
+        if(!root) {
+            return {};
+        }
+
+        tTJSVariant metadata;
+        if(TJS_FAILED(
+               root->PropGet(0, TJS_W("metadata"), nullptr, &metadata, root))) {
+            return {};
+        }
+        if(metadata.Type() != tvtObject) {
+            return {};
+        }
+        iTJSDispatch2 *metaObj = metadata.AsObjectNoAddRef();
+        if(!metaObj) {
+            return {};
+        }
+
+        tTJSVariant base;
+        if(TJS_FAILED(
+               metaObj->PropGet(0, TJS_W("base"), nullptr, &base, metaObj))) {
+            return {};
+        }
+        if(base.Type() != tvtObject) {
+            return {};
+        }
+        iTJSDispatch2 *baseObj = base.AsObjectNoAddRef();
+        if(!baseObj) {
+            return {};
+        }
+
+        tTJSVariant value;
+        if(TJS_FAILED(
+               baseObj->PropGet(0, field.c_str(), nullptr, &value, baseObj))) {
+            return {};
+        }
+        if(value.Type() == tvtVoid) {
+            return {};
+        }
+        return ttstr(value);
+    }
+
+    bool isMotionModule(const tTJSVariant &module) {
+        const auto snapshot = motion::detail::lookupModuleSnapshot(module);
+        return snapshot && snapshot->compiled->rootType() == 0;
+    }
+
+    tTJSVariant boundModuleVariant(const motion::EmotePlayer &self) {
+        const tTJSVariant module = self.getModule();
+        if(module.Type() == tvtObject) {
+            return module;
+        }
+        return self.getPlayer().getProject();
+    }
+
+} // namespace
+
+namespace motion {
+
+    EmotePlayer::EmotePlayer(ResourceManager rm) : _player(std::move(rm)) {
+        _player.setMaskMode(D3DEmoteModule::getMaskMode());
+    }
+
+    EmotePlayer::~EmotePlayer() = default;
+
+    // --- Properties ---
+
+    void EmotePlayer::setUseD3D(bool v) {
+        _useD3D = v;
+        _player.setUseD3D(v);
+    }
+
+    void EmotePlayer::setVisible(bool v) {
+        _visible = v;
+        _player.setVisible(v);
+    }
+
+    void EmotePlayer::setMeshDivisionRatio(double v) {
+        _meshDivisionRatio = v;
+        _player.setEmoteMeshDivisionRatio(v);
+    }
+
+    void EmotePlayer::setHairScale(double v) {
+        _hairScale = v;
+        _player.setHairScale(v);
+        _modified = true;
+    }
+
+    void EmotePlayer::setPartsScale(double v) {
+        _partsScale = v;
+        _player.setPartsScale(v);
+        _modified = true;
+    }
+
+    void EmotePlayer::setBustScale(double v) {
+        _bustScale = v;
+        _player.setBustScale(v);
+        _modified = true;
+    }
+
+    // Aligned to the original D3DEmotePlayer.animating (VM oracle
+    // after-oracle-trace-pass2): idle loop timelines report 0; see
+    // Player::getAnimating. `allplaying` stays the raw playing-set query.
+    bool EmotePlayer::getAnimating() const { return _player.getAnimating(); }
+
+    void EmotePlayer::setModule(tTJSVariant v) {
+        _module = v;
+        // Bridge the loaded PSB snapshot into Player's animation pipeline.
+        auto snapshot = detail::lookupModuleSnapshot(_module);
+        if(snapshot) {
+            _player.loadFromSnapshot(snapshot);
+        }
+    }
+
+    tTJSVariant EmotePlayer::getModule() const { return _module; }
+
+    void EmotePlayer::setMotionKey(ttstr v) {
+        // 参考 sdl3/emoteplayerclass.cpp（不编译）: set_motionKey()
+        _storageKey = v;
+        _player.bindMotionModuleKey(v);
+        const auto loaded = _player.getProject();
+        if(loaded.Type() == tvtObject) {
+            _module = loaded;
+        }
+        _modified = true;
+    }
+
+    void EmotePlayer::setMotion(ttstr v) {
+        // motion 属性仅存 clip 名；play() 启动播放
+        _clipLabel = v;
+        _modified = true;
+    }
+
+    ttstr EmotePlayer::getMotion() const {
+        if(!_clipLabel.IsEmpty()) {
+            return _clipLabel;
+        }
+        return _player.getMotion();
+    }
+
+    // --- Methods ---
+
+    // Reset wrapper request state so each play() resolves only the current
+    // storage and clip request.
+    void EmotePlayer::create() {
+        // Reset wrapper request state so each play() resolves only the current
+        // storage and clip request.
+        _module.Clear();
+        _storageKey.Clear();
+        _clipLabel.Clear();
+        _useD3D = false;
+        _smoothing = true;
+        _meshDivisionRatio = 1.0;
+        _queuing = false;
+        _hairScale = 1.0;
+        _partsScale = 1.0;
+        _bustScale = 1.0;
+        _bodyScale = 1.0;
+        _speedRatio = 20.0;
+        _drawVisible = true;
+        _drawOpacity = 1.0;
+        _opengl = false;
+        _visible = true;
+        _playCallback = false;
+        _isSelfClear = true;
+        _baseScale = 1.0f;
+        _userScale = 1.0f;
+        _mirrorRequested = false;
+        _mirrorChanged = false;
+        _mirrorBase = false;
+        _color = 0xFFFFFF;
+        _rot = 0.0;
+        _coordX = 0.0;
+        _coordY = 0.0;
+        _progress = 0.0;
+        _player.loadFromSnapshot(nullptr);
+        _player.setUseD3D(false);
+        _player.setVisible(true);
+        _player.setHairScale(1.0);
+        _player.setPartsScale(1.0);
+        _player.setBustScale(1.0);
+        _player.setEmoteMeshDivisionRatio(1.0);
+        _player.setTickCount(0.0);
+        _player.setFrameLoopTime(0.0);
+        _player.setSpeed(true);
+        _player.setEmoteCoord(0.0, 0.0, 0.0, 0.0);
+        _player.setEmoteScale(1.0, 0.0, 0.0);
+        _player.setRotate(0.0, 0.0, 0.0);
+        _player.setEmoteColor(static_cast<tjs_uint32>(_color), 0.0, 0.0);
+        _player.setMirror(false);
+        _modified = true;
+    }
+
+    void EmotePlayer::load(tTJSVariant data) {
+        _module = data;
+        auto snapshot = detail::lookupModuleSnapshot(_module);
+        if(snapshot) {
+            _player.loadFromSnapshot(snapshot);
+        }
+        _modified = true;
+    }
+
+    tTJSVariant EmotePlayer::clone() {
+        typedef ncbInstanceAdaptor<EmotePlayer> AdaptorT;
+
+        auto *copy = new EmotePlayer(ResourceManager{});
+        copyStateTo(*copy);
+
+        tTJSVariant result;
+        if(iTJSDispatch2 *adaptor = AdaptorT::CreateAdaptor(copy)) {
+            result = tTJSVariant(adaptor, adaptor);
+            adaptor->Release();
+        } else {
+            delete copy;
+        }
+        return result;
+    }
+
+    void EmotePlayer::copyStateTo(EmotePlayer &target) {
+        auto *copy = &target;
+        // Copy EmotePlayer-specific state
+        copy->_module = _module;
+        copy->_storageKey = _storageKey;
+        copy->_clipLabel = _clipLabel;
+        copy->_useD3D = _useD3D;
+        copy->_smoothing = _smoothing;
+        copy->_meshDivisionRatio = _meshDivisionRatio;
+        copy->_queuing = _queuing;
+        copy->_hairScale = _hairScale;
+        copy->_partsScale = _partsScale;
+        copy->_bustScale = _bustScale;
+        copy->_bodyScale = _bodyScale;
+        copy->_progress = _progress;
+        copy->_modified = _modified;
+        copy->_drawVisible = _drawVisible;
+        copy->_drawOpacity = _drawOpacity;
+        copy->_opengl = _opengl;
+        copy->_visible = _visible;
+        copy->_playCallback = _playCallback;
+        copy->_isSelfClear = _isSelfClear;
+        copy->_speedRatio = _speedRatio;
+        copy->_baseScale = _baseScale;
+        copy->_userScale = _userScale;
+        copy->_rot = _rot;
+        copy->_coordX = _coordX;
+        copy->_coordY = _coordY;
+        copy->_mirrorBase = _mirrorBase;
+        copy->_mirrorRequested = _mirrorRequested;
+        copy->_mirrorChanged = _mirrorChanged;
+        copy->_color = _color;
+
+        const bool hasMotion = copy->_player.loadCloneMotion(_player);
+        copy->_player.setUseD3D(copy->_useD3D);
+        copy->_player.setHairScale(copy->_hairScale);
+        copy->_player.setPartsScale(copy->_partsScale);
+        copy->_player.setBustScale(copy->_bustScale);
+        copy->_player.setEmoteMeshDivisionRatio(copy->_meshDivisionRatio);
+        copy->_player.setVisible(copy->_visible);
+
+        if(hasMotion) {
+            copy->_player.restorePlayback(_player.capturePlayback());
+            // Keep the swing and blink phases across a KAG layer transfer.
+            copy->_player.copyPhysicsFrom(_player);
+        }
+        // wrapper 变换在状态转移后推入（与 unserialize 同序）。
+        copy->_player.setEmoteCoord(copy->_coordX, copy->_coordY, 0.0, 0.0);
+        copy->_player.setEmoteScale(
+            static_cast<double>(copy->_baseScale) *
+                static_cast<double>(copy->_userScale),
+            0.0, 0.0);
+        copy->_player.setRotate(copy->_rot, 0.0, 0.0);
+        copy->_player.setEmoteColor(static_cast<tjs_uint32>(copy->_color),
+                                    0.0, 0.0);
+        copy->_player.setMirror(copy->_mirrorChanged);
+    }
+
+    void EmotePlayer::show() {
+        _visible = true;
+        _player.setVisible(true);
+    }
+
+    void EmotePlayer::hide() {
+        _visible = false;
+        _player.setVisible(false);
+    }
+
+    void EmotePlayer::assignState() {
+        _player.setVisible(_visible && _drawVisible);
+        _player.setUseD3D(_useD3D);
+        _player.setHairScale(_hairScale);
+        _player.setPartsScale(_partsScale);
+        _player.setBustScale(_bustScale);
+        _player.setEmoteMeshDivisionRatio(_meshDivisionRatio);
+        _player.setEmoteCoord(_coordX, _coordY, 0.0, 0.0);
+        const double finalScale =
+            static_cast<double>(_baseScale) * static_cast<double>(_userScale);
+        _player.setEmoteScale(finalScale, 0.0, 0.0);
+        _player.setRotate(_rot, 0.0, 0.0);
+        _modified = false;
+    }
+
+    void EmotePlayer::setTickCount(double v) {
+        if(!std::isfinite(v)) {
+            return;
+        }
+        _progress = v;
+        // EmotePlayer exposes REF's millisecond clock, while Player stores
+        // frame-domain time internally at 60 Hz. Keep both clocks aligned so
+        // a TJS tickCount write affects the next progress/evaluation pass.
+        _player.setTickCount(v);
+        _player.setFrameLoopTime(v * 60.0 / 1000.0);
+    }
+
+    void EmotePlayer::initPhysics(tTJSVariant rule) {
+        if(rule.Type() != tvtVoid) {
+            _player.setMetadata(rule);
+        }
+        _player.initPhysics(rule);
+        _modified = true;
+    }
+
+    tTJSVariant EmotePlayer::serialize() {
+        // The versioned superset schema keeps Player fields at the top level and
+        // stores wrapper transform state separately. REF coordinate keys remain
+        // accepted; legacy snapshots without wrapper keys retain current defaults.
+        tTJSVariant playerState = _player.serialize();
+        std::vector<std::pair<std::string, tTJSVariant>> entries;
+        if(playerState.Type() == tvtObject &&
+           playerState.AsObjectNoAddRef() != nullptr) {
+            motion::internal::DictionaryEnumerator callback;
+            tTJSVariantClosure closure(&callback, nullptr);
+            playerState.AsObjectNoAddRef()->EnumMembers(
+                TJS_IGNOREPROP, &closure, playerState.AsObjectNoAddRef());
+            entries.reserve(callback.entries.size() + 11);
+            for(auto &[key, value] : callback.entries) {
+                entries.emplace_back(key.AsStdString(), value);
+            }
+        }
+        const double finalScale =
+            static_cast<double>(_baseScale) * static_cast<double>(_userScale);
+        entries.emplace_back("schemaVersion", static_cast<tjs_int64>(2));
+        entries.emplace_back("currCoordx", _coordX);
+        entries.emplace_back("currCoordy", _coordY);
+        entries.emplace_back("currAngle", _rot);
+        entries.emplace_back("currZx", finalScale);
+        entries.emplace_back("currZy", finalScale);
+        entries.emplace_back("userScale", static_cast<double>(_userScale));
+        entries.emplace_back("baseScale", static_cast<double>(_baseScale));
+        entries.emplace_back("color", static_cast<tjs_int64>(_color));
+        entries.emplace_back("mirror", _mirrorRequested);
+        entries.emplace_back("speedRatio", _speedRatio);
+        return detail::makeDictionary(entries);
+    }
+
+    void EmotePlayer::unserialize(tTJSVariant data) {
+        // Wrapper fields are optional. Restore Player state first, then apply
+        // wrapper transforms after the node tree is ready.
+        if(data.Type() == tvtObject && data.AsObjectNoAddRef() != nullptr) {
+            iTJSDispatch2 *dict = data.AsObjectNoAddRef();
+            auto readKey = [&](const tjs_char *key, tTJSVariant &out) {
+                return dict != nullptr &&
+                    TJS_SUCCEEDED(
+                        dict->PropGet(0, key, nullptr, &out, dict)) &&
+                    out.Type() != tvtVoid;
+            };
+            tTJSVariant value;
+            if(readKey(TJS_W("tickcount"), value)) {
+                setTickCount(value.AsReal());
+            }
+            if(readKey(TJS_W("currCoordx"), value)) {
+                _coordX = value.AsReal();
+            }
+            if(readKey(TJS_W("currCoordy"), value)) {
+                _coordY = value.AsReal();
+            }
+            if(readKey(TJS_W("currAngle"), value)) {
+                _rot = value.AsReal();
+            }
+            if(readKey(TJS_W("userScale"), value)) {
+                _userScale = static_cast<float>(value.AsReal());
+            } else if(readKey(TJS_W("currZx"), value)) {
+                // REF 存档只存最终 scale（currZx/currZy 均分），base 保持
+                // 现值时 user 即最终 scale。
+                _userScale = static_cast<float>(value.AsReal());
+            }
+            if(readKey(TJS_W("baseScale"), value)) {
+                _baseScale = static_cast<float>(value.AsReal());
+            }
+            if(readKey(TJS_W("color"), value)) {
+                _color = static_cast<tjs_int>(value.AsInteger());
+            }
+            if(readKey(TJS_W("mirror"), value)) {
+                _mirrorRequested = value.operator bool();
+                _mirrorChanged = (_mirrorRequested != _mirrorBase);
+            }
+            if(readKey(TJS_W("speedRatio"), value)) {
+                _speedRatio = value.AsReal();
+            }
+        }
+        _player.unserialize(data);
+        // wrapper 变换在 Player 状态恢复之后推入（Player::unserialize 可能
+        // ensureMotionLoaded 重建节点树）。
+        _player.setEmoteCoord(_coordX, _coordY, 0.0, 0.0);
+        _player.setEmoteScale(
+            static_cast<double>(_baseScale) * static_cast<double>(_userScale),
+            0.0, 0.0);
+        _player.setRotate(_rot, 0.0, 0.0);
+        _player.setEmoteColor(static_cast<tjs_uint32>(_color), 0.0, 0.0);
+        _player.setMirror(_mirrorChanged);
+        _modified = true;
+    }
+
+    void EmotePlayer::setRot(double rot, double transition, double ease) {
+        _rot = rot;
+        _player.setRotate(rot, transition, ease);
+        _modified = true;
+    }
+
+    void EmotePlayer::setRotate(double rot, double transition, double ease) {
+        setRot(rot, transition, ease);
+    }
+
+    tjs_error EmotePlayer::setRotCompat(tTJSVariant *, tjs_int numparams,
+                                        tTJSVariant **param,
+                                        EmotePlayer *self) {
+        if(!self) {
+            return TJS_E_INVALIDOBJECT;
+        }
+        if(numparams < 1 || !param[0]) {
+            return TJS_E_INVALIDPARAM;
+        }
+
+        const double transition =
+            (numparams >= 2 && param[1]) ? param[1]->AsReal() : 0.0;
+        const double ease =
+            (numparams >= 3 && param[2]) ? param[2]->AsReal() : 0.0;
+        self->setRot(param[0]->AsReal(), transition, ease);
+        return TJS_S_OK;
+    }
+
+    double EmotePlayer::getRot() { return 0.0; }
+
+    void EmotePlayer::setCoord(double x, double y, double transition,
+                               double ease) {
+        _coordX = x;
+        _coordY = y;
+        _player.setEmoteCoord(x, y, transition, ease);
+        _modified = true;
+    }
+
+    tjs_error EmotePlayer::setCoordCompat(tTJSVariant *, tjs_int numparams,
+                                          tTJSVariant **param,
+                                          EmotePlayer *self) {
+        if(!self) {
+            return TJS_E_INVALIDOBJECT;
+        }
+        if(numparams < 2 || !param[0] || !param[1]) {
+            return TJS_E_INVALIDPARAM;
+        }
+
+        const double transition =
+            (numparams >= 3 && param[2]) ? param[2]->AsReal() : 0.0;
+        const double ease =
+            (numparams >= 4 && param[3]) ? param[3]->AsReal() : 0.0;
+        self->setCoord(param[0]->AsReal(), param[1]->AsReal(), transition,
+                       ease);
+        return TJS_S_OK;
+    }
+
+    // Apply finalScale = baseScale * userScale to the inner Player.
+    void EmotePlayer::setScale(double s, double transition, double ease) {
+        _userScale = static_cast<float>(s);
+        const double finalScale =
+            static_cast<double>(_baseScale) * static_cast<double>(_userScale);
+        _player.setEmoteScale(finalScale, transition, ease);
+        _modified = true;
+    }
+
+    tjs_error EmotePlayer::setScaleCompat(tTJSVariant *, tjs_int numparams,
+                                          tTJSVariant **param,
+                                          EmotePlayer *self) {
+        if(!self) {
+            return TJS_E_INVALIDOBJECT;
+        }
+        if(numparams < 1 || !param[0]) {
+            return TJS_E_INVALIDPARAM;
+        }
+
+        const double transition =
+            (numparams >= 2 && param[1]) ? param[1]->AsReal() : 0.0;
+        const double ease =
+            (numparams >= 3 && param[2]) ? param[2]->AsReal() : 0.0;
+        self->setScale(param[0]->AsReal(), transition, ease);
+        return TJS_S_OK;
+    }
+
+    double EmotePlayer::getScale() { return 1.0; }
+
+    void EmotePlayer::setMirror(bool mirror) {
+        // Derive the effective root flip from the baseline bit and forward it
+        // to Player, which resets controller state when the flip changes.
+        _mirrorRequested = mirror;
+        _mirrorChanged = (_mirrorRequested != _mirrorBase);
+        _player.setMirror(_mirrorChanged);
+        _modified = true;
+    }
+
+    void EmotePlayer::setColor(tjs_int color, double transition, double ease) {
+        _color = color;
+        _player.setEmoteColor(static_cast<tjs_uint32>(color), transition, ease);
+        _modified = true;
+    }
+
+    tjs_error EmotePlayer::setColorCompat(tTJSVariant *, tjs_int numparams,
+                                          tTJSVariant **param,
+                                          EmotePlayer *self) {
+        if(!self) {
+            return TJS_E_INVALIDOBJECT;
+        }
+        if(numparams < 1 || !param[0]) {
+            return TJS_E_INVALIDPARAM;
+        }
+
+        const double transition =
+            (numparams >= 2 && param[1]) ? param[1]->AsReal() : 0.0;
+        const double ease =
+            (numparams >= 3 && param[2]) ? param[2]->AsReal() : 0.0;
+        self->setColor(param[0]->AsInteger(), transition, ease);
+        return TJS_S_OK;
+    }
+    tjs_int EmotePlayer::getColor() { return 0; }
+
+    // --- Variable system: delegates to Player ---
+    void EmotePlayer::setVariable(ttstr label, double value, double transition,
+                                  double ease) {
+        _player.setVariable(label, value, transition, ease);
+        _modified = true;
+    }
+
+    tjs_error EmotePlayer::setVariableCompat(tTJSVariant *, tjs_int numparams,
+                                             tTJSVariant **param,
+                                             EmotePlayer *self) {
+        if(!self) {
+            return TJS_E_INVALIDOBJECT;
+        }
+        if(numparams < 2 || !param[0] || !param[1]) {
+            return TJS_E_INVALIDPARAM;
+        }
+
+        const double transition =
+            (numparams >= 3 && param[2]) ? param[2]->AsReal() : 0.0;
+        const double ease =
+            (numparams >= 4 && param[3]) ? param[3]->AsReal() : 0.0;
+        self->setVariable(ttstr(*param[0]), param[1]->AsReal(), transition,
+                          ease);
+        return TJS_S_OK;
+    }
+
+    double EmotePlayer::getVariable(ttstr label) {
+        return _player.getVariable(label);
+    }
+
+    tTJSVariant EmotePlayer::getVariableFrameList(ttstr label) {
+        return _player.getVariableFrameList(label);
+    }
+
+    tjs_int EmotePlayer::countVariables() { return _player.countVariables(); }
+
+    ttstr EmotePlayer::getVariableLabelAt(tjs_int idx) {
+        return _player.getVariableLabelAt(idx);
+    }
+
+    tjs_int EmotePlayer::countVariableFrameAt(tjs_int idx) {
+        return _player.countVariableFrameAt(idx);
+    }
+
+    ttstr EmotePlayer::getVariableFrameLabelAt(tjs_int idx, tjs_int frameIdx) {
+        return _player.getVariableFrameLabelAt(idx, frameIdx);
+    }
+
+    double EmotePlayer::getVariableFrameValueAt(tjs_int idx, tjs_int frameIdx) {
+        return _player.getVariableFrameValueAt(idx, frameIdx);
+    }
+
+    // --- Wind/Force ---
+    void EmotePlayer::startWind(double start, double goal, double speed,
+                                double powerMin, double powerMax) {
+        _player.startWind(start, goal, speed, powerMin, powerMax);
+        _modified = true;
+    }
+
+    tjs_error EmotePlayer::startWindCompat(tTJSVariant *, tjs_int numparams,
+                                           tTJSVariant **param,
+                                           EmotePlayer *self) {
+        if(!self) {
+            return TJS_E_INVALIDOBJECT;
+        }
+        if(numparams < 5 || !param[0] || !param[1] || !param[2] || !param[3] ||
+           !param[4]) {
+            return TJS_E_INVALIDPARAM;
+        }
+
+        self->startWind(param[0]->AsReal(), param[1]->AsReal(),
+                        param[2]->AsReal(), param[3]->AsReal(),
+                        param[4]->AsReal());
+        return TJS_S_OK;
+    }
+
+    void EmotePlayer::stopWind() {
+        _player.stopWind();
+        _modified = true;
+    }
+
+    tjs_error EmotePlayer::stopWindCompat(tTJSVariant *, tjs_int,
+                                          tTJSVariant **,
+                                          EmotePlayer *self) {
+        if(!self) {
+            return TJS_E_INVALIDOBJECT;
+        }
+        self->stopWind();
+        return TJS_S_OK;
+    }
+
+    // --- Timeline methods: delegate to Player ---
+
+    tjs_int EmotePlayer::countMainTimelines() {
+        return _player.countMainTimelines();
+    }
+
+    ttstr EmotePlayer::getMainTimelineLabelAt(tjs_int idx) {
+        return _player.getMainTimelineLabelAt(idx);
+    }
+
+    tTJSVariant EmotePlayer::getMainTimelineLabelList() {
+        return _player.getMainTimelineLabelList();
+    }
+
+    tjs_int EmotePlayer::countDiffTimelines() {
+        return _player.countDiffTimelines();
+    }
+
+    ttstr EmotePlayer::getDiffTimelineLabelAt(tjs_int idx) {
+        return _player.getDiffTimelineLabelAt(idx);
+    }
+
+    tTJSVariant EmotePlayer::getDiffTimelineLabelList() {
+        return _player.getDiffTimelineLabelList();
+    }
+
+    tjs_int EmotePlayer::countPlayingTimelines() {
+        return _player.countPlayingTimelines();
+    }
+
+    ttstr EmotePlayer::getPlayingTimelineLabelAt(tjs_int idx) {
+        return _player.getPlayingTimelineLabelAt(idx);
+    }
+
+    tjs_int EmotePlayer::getPlayingTimelineFlagsAt(tjs_int idx) {
+        return _player.getPlayingTimelineFlagsAt(idx);
+    }
+
+    bool EmotePlayer::isLoopTimeline(ttstr label) {
+        return _player.getLoopTimeline(label);
+    }
+
+    bool EmotePlayer::getLoopTimeline(ttstr label) {
+        return isLoopTimeline(label);
+    }
+
+    tjs_int EmotePlayer::getTimelineTotalFrameCount(ttstr label) {
+        return _player.getTimelineTotalFrameCount(label);
+    }
+
+    void EmotePlayer::playTimeline(ttstr label, tjs_int flags) {
+        _player.playTimeline(label, flags);
+        _modified = true;
+    }
+
+    bool EmotePlayer::isTimelinePlaying(ttstr label) {
+        return _player.getTimelinePlaying(label);
+    }
+
+    bool EmotePlayer::getTimelinePlaying(ttstr label) {
+        return isTimelinePlaying(label);
+    }
+
+    void EmotePlayer::stopTimeline(ttstr label) {
+        _player.stopTimeline(label);
+    }
+
+    void EmotePlayer::setTimelineBlendRatio(ttstr label, double ratio) {
+        _player.setTimelineBlendRatio(label, ratio);
+    }
+
+    double EmotePlayer::getTimelineBlendRatio(ttstr label) {
+        return _player.getTimelineBlendRatio(label);
+    }
+
+    tjs_error EmotePlayer::setTimelineBlendRatioCompat(
+        tTJSVariant *, tjs_int numparams, tTJSVariant **param,
+        EmotePlayer *self) {
+        if(!self) {
+            return TJS_E_INVALIDOBJECT;
+        }
+        if(numparams < 2 || !param[0] || !param[1]) {
+            return TJS_E_BADPARAMCOUNT;
+        }
+        const ttstr label(*param[0]);
+        const double ratio = param[1]->AsReal();
+        const double transition =
+            (numparams >= 3 && param[2]) ? param[2]->AsReal() : 0.0;
+        const double easing =
+            (numparams >= 4 && param[3]) ? param[3]->AsReal() : 0.0;
+        const bool stopWhenBlendDone =
+            (numparams >= 5 && param[4]) ? param[4]->AsInteger() != 0 : false;
+        self->_player.setTimelineBlendRatioEx(label, ratio, transition,
+                                              easing, stopWhenBlendDone);
+        return TJS_S_OK;
+    }
+
+    void EmotePlayer::fadeInTimeline(ttstr label, double duration,
+                                     tjs_int flags) {
+        // 参考 sdl3：零时长 fadeIn 等价于 playTimeline
+        if(duration <= 0.0) {
+            LOGGER->debug("EmotePlayer::fadeInTimeline({}, {}): zero-duration "
+                          "→ playTimeline",
+                          label.AsStdString(), duration);
+            playTimeline(label, flags);
+            return;
+        }
+        _player.fadeInTimeline(label, duration, flags);
+        _modified = true;
+    }
+
+    void EmotePlayer::fadeOutTimeline(ttstr label, double duration,
+                                      tjs_int flags) {
+        // 参考 sdl3：零时长 fadeOut 等价于 stopTimeline
+        if(duration <= 0.0) {
+            LOGGER->debug("EmotePlayer::fadeOutTimeline({}, {}): zero-duration "
+                          "→ stopTimeline",
+                          label.AsStdString(), duration);
+            stopTimeline(label);
+            return;
+        }
+        _player.fadeOutTimeline(label, duration, flags);
+        _modified = true;
+    }
+
+    tTJSVariant EmotePlayer::getPlayingTimelineInfoList() {
+        return _player.getPlayingTimelineInfoList();
+    }
+
+    void EmotePlayer::setTimeline(ttstr label, bool loop) {
+        // `loop` controls TimelineState.loop, including skipToSync and
+        // frame-advance wrapping. Start the timeline with the non-parallel play
+        // flag and replace the current playing set.
+        _player.setTimelineLoop(label, loop);
+        _player.playTimeline(label, 0);
+    }
+
+    bool EmotePlayer::play(ttstr label, tjs_int flags) {
+        // EmotePlayer::play() starts motion from one of three sources:
+        //   1) a module bound through motionKey;
+        //   2) a single cached motion PSB selected by chara and motion;
+        //   3) a multi-cache composite assembled by addEmoteFile.
+        if(label.IsEmpty()) {
+            label = _clipLabel;
+        }
+
+        EmotePlayMode mode = EmotePlayMode::None;
+        ttstr clipLookupLabel;
+        bool selfClear = true;
+        auto &rm = _player.getResourceManagerNative();
+        const tTJSVariant module = boundModuleVariant(*this);
+
+        if(_player.hasActiveMotion() || module.Type() == tvtObject) {
+            if(!_player.hasActiveMotion() && module.Type() == tvtObject) {
+                if(const auto snapshot = detail::lookupModuleSnapshot(module)) {
+                    _player.loadFromSnapshot(snapshot);
+                }
+            }
+            if(_player.hasActiveMotion()) {
+                mode = EmotePlayMode::MotionKey;
+                selfClear = true;
+                const ttstr metaChara =
+                    readMetadataBaseField(module, TJS_W("chara"));
+                const ttstr metaMotion =
+                    readMetadataBaseField(module, TJS_W("motion"));
+                if(!metaChara.IsEmpty()) {
+                    _player.setChara(metaChara);
+                }
+                clipLookupLabel = !metaMotion.IsEmpty() ? metaMotion : label;
+                LOGGER->debug("EmotePlayer::play mode=MotionKey storageKey={} "
+                              "clipLookup={} playLabel={}",
+                              _storageKey.AsStdString(),
+                              clipLookupLabel.AsStdString(),
+                              label.AsStdString());
+            }
+        }
+
+        if(mode == EmotePlayMode::None) {
+            const auto cached = rm.uniqueCachedModules();
+            if(cached.size() == 1 && isMotionModule(cached.front().module)) {
+                mode = EmotePlayMode::SingleCache;
+                selfClear = true;
+                const auto &entry = cached.front();
+                if(!_player.hasActiveMotion()) {
+                    _player.bindMotionModuleKey(ttstr(entry.key.c_str()));
+                    _storageKey = ttstr(entry.key.c_str());
+                    _module = entry.module;
+                }
+                const ttstr metaChara =
+                    readMetadataBaseField(entry.module, TJS_W("chara"));
+                const ttstr metaMotion =
+                    readMetadataBaseField(entry.module, TJS_W("motion"));
+                if(!metaChara.IsEmpty()) {
+                    _player.setChara(metaChara);
+                }
+                clipLookupLabel = !metaMotion.IsEmpty() ? metaMotion : label;
+                LOGGER->debug(
+                    "EmotePlayer::play mode=SingleCache key={} chara={} "
+                    "clipLookup={}",
+                    entry.key, _player.getChara().AsStdString(),
+                    clipLookupLabel.AsStdString());
+            } else if(!cached.empty()) {
+                // 参考 sdl3：multi-cache 分支 — 选主 PSB 后交叉链接其余缓存项
+                mode = EmotePlayMode::MultiCache;
+                selfClear = false;
+                const auto requestedChara = _player.getChara().AsStdString();
+                const auto requestedMotion = label.AsStdString();
+                const tTJSVariant lastLoaded = rm.getLastLoadedModule();
+                auto *lastLoadedObject = lastLoaded.Type() == tvtObject
+                    ? lastLoaded.AsObjectNoAddRef()
+                    : nullptr;
+                std::vector<detail::MultiCacheCandidate> candidates;
+                candidates.reserve(cached.size());
+                for(const auto &entry : cached) {
+                    const ttstr metaChara =
+                        readMetadataBaseField(entry.module, TJS_W("chara"));
+                    const ttstr metaMotion =
+                        readMetadataBaseField(entry.module, TJS_W("motion"));
+                    const auto snapshot =
+                        detail::lookupModuleSnapshot(entry.module);
+                    candidates.push_back({
+                        metaChara.AsStdString(),
+                        metaMotion.AsStdString(),
+                        entry.loadGeneration,
+                        entry.module.AsObjectNoAddRef() == lastLoadedObject,
+                        snapshot != nullptr,
+                    });
+                }
+                const auto selectedIndex = detail::selectMultiCacheCandidate(
+                    candidates, requestedChara, requestedMotion);
+                if(selectedIndex !=
+                   std::numeric_limits<std::size_t>::max()) {
+                    const auto &selected = cached[selectedIndex];
+                    const auto &selectedCandidate = candidates[selectedIndex];
+                    const auto primarySnapshot =
+                        detail::lookupModuleSnapshot(selected.module);
+                    _player.bindMotionModuleKey(
+                        ttstr(selected.key.c_str()));
+                    _storageKey = ttstr(selected.key.c_str());
+                    _module = selected.module;
+                    _player.setChara(
+                        ttstr(selectedCandidate.chara.c_str()));
+                    clipLookupLabel =
+                        ttstr(selectedCandidate.motion.c_str());
+
+                    std::vector<const ResourceManager::CachedModuleEntry *>
+                        ordered;
+                    ordered.reserve(cached.size());
+                    for(const auto &entry : cached) {
+                        ordered.push_back(&entry);
+                    }
+                    std::sort(ordered.begin(), ordered.end(),
+                              [](const auto *left, const auto *right) {
+                                  return left->loadGeneration <
+                                      right->loadGeneration;
+                              });
+                    for(const auto *entry : ordered) {
+                        const auto snapshot =
+                            detail::lookupModuleSnapshot(entry->module);
+                        if(snapshot &&
+                           snapshot.get() != primarySnapshot.get()) {
+                            _player.addEmoteFile(snapshot);
+                        }
+                    }
+                    LOGGER->debug(
+                        "EmotePlayer::play mode=MultiCache primary key={} "
+                        "chara={} motion={} generation={}",
+                        selected.key, selectedCandidate.chara,
+                        selectedCandidate.motion,
+                        selected.loadGeneration);
+                    LOGGER->debug(
+                        "EmotePlayer::play mode=MultiCache: linked {} attached "
+                        "snapshot(s)",
+                        primarySnapshot->attachedSnapshots.size());
+                } else {
+                    // Select a loaded candidate by exact chara/motion match, then by
+                    // lastLoaded/generation preference. When no candidate matches, enter
+                    // the observable fallback path.
+                    LOGGER->warn(
+                        "EmotePlayer::play mode=MultiCache: no candidate "
+                        "matches requested chara='{}' motion='{}' over {} "
+                        "cached module(s); falling back",
+                        requestedChara, requestedMotion, cached.size());
+                }
+            }
+        }
+
+        if(clipLookupLabel.IsEmpty()) {
+            if(label.IsEmpty()) {
+                LOGGER->error(
+                    "EmotePlayer::play(): no module/motion resolved in any "
+                    "EmotePlayer play mode");
+                throw std::runtime_error(
+                    "motionplayer: EmotePlayer.play() could not resolve motion "
+                    "module");
+            }
+            clipLookupLabel = label;
+            LOGGER->warn("EmotePlayer::play: no play mode matched; fallback to "
+                         "playLabel={}",
+                         label.AsStdString());
+        }
+
+        _clipLabel = label;
+        _progress = 0.0;
+        _isSelfClear = selfClear;
+
+        // 参考 sdl3：play 开始时重置 tick / playing 状态
+        _player.setTickCount(0.0);
+        _player.setFrameLoopTime(0.0);
+        _player.setSpeed(true);
+
+        const bool started = _player.playMotion(clipLookupLabel, flags);
+        if(!started && !label.IsEmpty() && clipLookupLabel != label) {
+            LOGGER->debug(
+                "EmotePlayer::play: clipLookup={} failed; retry playLabel={}",
+                clipLookupLabel.AsStdString(), label.AsStdString());
+            const bool retryStarted = _player.playMotion(label, flags);
+            _modified = true;
+            return retryStarted;
+        }
+
+        // Do not force allplaying here: playMotion settles it from the
+        // playing-timeline list so `animating` stays false when only the base
+        // clip is loaded.
+        _modified = true;
+        return started;
+    }
+
+    void EmotePlayer::draw(tTJSVariant target) {
+        SlowPhaseProbe probe("draw");
+        _player.draw(target);
+        _modified = true;
+    }
+
+    // ============================================================
+    // EmotePlayer ABI members.
+
+    namespace {
+        // Fill the entire layer surface with 0xAARRGGBB (BGRA byte order) and
+        // trigger a layer update.
+        bool fillLayerColor(iTJSDispatch2 *layerObject, tTJSNI_BaseLayer *layer,
+                            tjs_uint32 color) {
+            if(layerObject == nullptr || layer == nullptr) {
+                return false;
+            }
+            const auto view = pluginSafety::LayerWriteView::create(layerObject);
+            if(!view) {
+                return false;
+            }
+            const tjs_int height = view.value.height();
+            const tjs_int width = view.value.width();
+            const tjs_uint8 b = static_cast<tjs_uint8>(color & 0xFF);
+            const tjs_uint8 g = static_cast<tjs_uint8>((color >> 8) & 0xFF);
+            const tjs_uint8 r = static_cast<tjs_uint8>((color >> 16) & 0xFF);
+            const tjs_uint8 a = static_cast<tjs_uint8>((color >> 24) & 0xFF);
+            for(tjs_int y = 0; y < height; ++y) {
+                const auto rowResult = view.value.row(y);
+                if(!rowResult) {
+                    return false;
+                }
+                auto *row = rowResult.value;
+                for(tjs_int x = 0; x < width; ++x) {
+                    auto *px = row + x * 4;
+                    px[0] = b;
+                    px[1] = g;
+                    px[2] = r;
+                    px[3] = a;
+                }
+            }
+            layer->Update();
+            return true;
+        }
+    } // namespace
+
+    void EmotePlayer::clear(tTJSVariant layer, tjs_uint32 neutralColor) {
+        // REF emoteplayerclass.cpp:470：参数可以是 SeparateLayerAdaptor
+        // （清其 private render target）或裸 Layer；两者都解析不到时 REF
+        // 静默 return，这里以 warn 记录同一行为。
+        iTJSDispatch2 *obj = layer.Type() == tvtObject
+            ? layer.AsObjectNoAddRef()
+            : nullptr;
+        if(obj == nullptr) {
+            LOGGER->warn("EmotePlayer::clear: non-object layer argument; "
+                         "nothing filled");
+            return;
+        }
+        const auto closure = layer.AsObjectClosureNoAddRef();
+        iTJSDispatch2 *target = closure.ObjThis
+            ? closure.ObjThis
+            : (closure.Object ? closure.Object : obj);
+        tTJSNI_BaseLayer *native = nullptr;
+        if(auto *adaptor =
+               ncbInstanceAdaptor<SeparateLayerAdaptor>::GetNativeInstance(
+                   target, false)) {
+            iTJSDispatch2 *privateTarget =
+                adaptor->getPrivateRenderTargetObject();
+            if(privateTarget == nullptr) {
+                return;
+            }
+            if(auto *privateLayer =
+                   resolvePrivateMotionGLLNative(privateTarget)) {
+                const auto width =
+                    static_cast<tjs_int>(privateLayer->GetWidth());
+                const auto height =
+                    static_cast<tjs_int>(privateLayer->GetHeight());
+                if(width > 0 && height > 0) {
+                    privateLayer->FillRect(tTVPRect(0, 0, width, height),
+                                           neutralColor);
+                    privateLayer->Update(false);
+                }
+                return;
+            }
+            if(TJS_SUCCEEDED(privateTarget->NativeInstanceSupport(
+                   TJS_NIS_GETINSTANCE, tTJSNC_Layer::ClassID,
+                   reinterpret_cast<iTJSNativeInstance **>(&native))) &&
+               native != nullptr) {
+                if(fillLayerColor(privateTarget, native, neutralColor)) {
+                    return;
+                }
+            }
+            native = nullptr;
+        }
+        if(target != nullptr &&
+           TJS_SUCCEEDED(target->NativeInstanceSupport(
+                   TJS_NIS_GETINSTANCE, tTJSNC_Layer::ClassID,
+                   reinterpret_cast<iTJSNativeInstance **>(&native))) &&
+           native != nullptr &&
+           fillLayerColor(target, native, neutralColor)) {
+            return;
+        }
+        LOGGER->warn("EmotePlayer::clear: argument carries no "
+                     "tTJSNI_BaseLayer; nothing filled");
+    }
+
+    void EmotePlayer::assign(tTJSVariant another) {
+        // Keep the compatibility member as a logged no-op; no copy semantics are defined.
+        (void)another;
+        LOGGER->info("EmotePlayer::assign TODO");
+    }
+
+    void EmotePlayer::setCameraOffset(tjs_int w, tjs_int h) {
+        // Pack (w, h) into an {x, y} object and forward to
+        // Player::setCameraOffset.
+        iTJSDispatch2 *dict = TJSCreateDictionaryObject();
+        if(dict == nullptr) {
+            LOGGER->warn("EmotePlayer::setCameraOffset: failed to create "
+                         "argument object; offset not stored");
+            return;
+        }
+        tTJSVariant xv(static_cast<tjs_int64>(w));
+        tTJSVariant yv(static_cast<tjs_int64>(h));
+        dict->PropSet(TJS_MEMBERENSURE, TJS_W("x"), nullptr, &xv, dict);
+        dict->PropSet(TJS_MEMBERENSURE, TJS_W("y"), nullptr, &yv, dict);
+        tTJSVariant offset(dict, dict);
+        dict->Release();
+        _player.setCameraOffset(offset);
+        _modified = true;
+    }
+
+    tTJSVariant EmotePlayer::getVariableKeys() {
+        // REF emoteplayerclass.cpp:346 get_variableKeys：把当前文件的
+        // _varList 键打包成 TJS 数组；setter 在 REF 里抛错，这里注册为
+        // RO property 达到同样的“写入被拒”。
+        const tjs_int count = _player.countVariables();
+        std::vector<std::string> labels;
+        labels.reserve(static_cast<size_t>(count));
+        for(tjs_int i = 0; i < count; ++i) {
+            labels.push_back(_player.getVariableLabelAt(i).AsStdString());
+        }
+        return detail::makeArray(detail::stringsToVariants(labels));
+    }
+
+    tjs_error EmotePlayer::setDrawAffineTranslateMatrixCompat(
+        tTJSVariant *result, tjs_int numparams, tTJSVariant **param,
+        EmotePlayer *self) {
+        if(!self) {
+            return TJS_E_INVALIDOBJECT;
+        }
+        return Player::setDrawAffineTranslateMatrixCompat(
+            result, numparams, param, &self->_player);
+    }
+
+    void EmotePlayer::addPlayCallback() { _playCallback = true; }
+
+    void EmotePlayer::skip() {
+        LOGGER->debug("EmotePlayer::skip(): delegating to skipToSync()");
+        skipToSync();
+    }
+
+    void EmotePlayer::skipToSync() {
+        _player.skipToSync();
+        _modified = true;
+    }
+
+    // Parameterless sync release; time advancement is driven by progress().
+    void EmotePlayer::pass() {
+        _player.releaseSyncWait();
+        _modified = true;
+    }
+
+    void EmotePlayer::progress(double dt) {
+        if(dt < 0.0 || dt > 60000.0) {
+            LOGGER->warn("EmotePlayer::progress({}): clamping abnormal dt to 0",
+                         dt);
+            dt = 0.0;
+        }
+        _progress += dt;
+        {
+            SlowPhaseProbe probe("progress");
+            _player.progressMs(dt);
+        }
+        _modified = true;
+    }
+
+    tjs_error EmotePlayer::progressCompat(tTJSVariant *, tjs_int numparams,
+                                          tTJSVariant **param,
+                                          EmotePlayer *self) {
+        if(!self) {
+            return TJS_E_INVALIDOBJECT;
+        }
+
+        double delta = 0.0;
+        if(numparams > 0 && param[0] && param[0]->Type() != tvtVoid) {
+            delta = param[0]->AsReal();
+        }
+        self->progress(delta);
+        return TJS_S_OK;
+    }
+
+    // Route outer force by label to bust, hair, or parts.
+    void EmotePlayer::setOuterForce(double x, double y) {
+        setOuterForce(TJS_W("bust"), x, y, 0.0, 0.0);
+    }
+
+    void EmotePlayer::setOuterForce(ttstr label, double x, double y,
+                                    double transition, double ease) {
+        _player.setOuterForce(label, x, y, transition, ease);
+        _modified = true;
+    }
+
+    tjs_error EmotePlayer::setOuterForceCompat(tTJSVariant *, tjs_int numparams,
+                                               tTJSVariant **param,
+                                               EmotePlayer *self) {
+        if(!self) {
+            return TJS_E_INVALIDOBJECT;
+        }
+        if(numparams < 3 || !param[0] || !param[1] || !param[2]) {
+            return TJS_E_INVALIDPARAM;
+        }
+
+        const ttstr label(*param[0]);
+        const double transition =
+            (numparams >= 4 && param[3]) ? param[3]->AsReal() : 0.0;
+        const double ease =
+            (numparams >= 5 && param[4]) ? param[4]->AsReal() : 0.0;
+        self->setOuterForce(label, param[1]->AsReal(), param[2]->AsReal(),
+                            transition, ease);
+        return TJS_S_OK;
+    }
+
+    tTJSVariant EmotePlayer::getOuterForce() {
+        return _player.getOuterForce(TJS_W("bust"));
+    }
+
+    bool EmotePlayer::contains(double x, double y) {
+        if(!_visible) {
+            return false;
+        }
+
+        // Prefer the last rendered AABB. setCoord identifies the model origin,
+        // and motion width/height may be zero.
+        if(_player.hitTestBounds(x, y)) {
+            return true;
+        }
+
+        const double scale = static_cast<double>(_baseScale) *
+            static_cast<double>(_userScale);
+        const double width = _player.getActiveMotionWidth();
+        const double height = _player.getActiveMotionHeight();
+        if(!(width > 0.0 && height > 0.0 && scale > 0.0)) {
+            return false;
+        }
+
+        // setCoord/setScale are baked into the root node's local transform,
+        // so this box is local space just like node bounds are. Compare it
+        // against the inverted point, otherwise a non-identity draw affine
+        // drags the box toward the origin (the touch area then collapses into
+        // the top-left corner).
+        double localX = 0.0;
+        double localY = 0.0;
+        if(!_player.screenPointToLocal(x, y, localX, localY)) {
+            return false;
+        }
+        const auto scaledWidth = width * scale;
+        const auto scaledHeight = height * scale;
+        const double minX = _coordX - scaledWidth * 0.5;
+        const double minY = _coordY - scaledHeight * 0.5;
+        return localX >= minX && localX <= (minX + scaledWidth) &&
+            localY >= minY && localY <= (minY + scaledHeight);
+    }
+
+    bool EmotePlayer::contains(ttstr label, double x, double y) {
+        if(!_visible || label.IsEmpty()) {
+            return false;
+        }
+        return _player.hitTestLayer(label, x, y);
+    }
+
+    tjs_error EmotePlayer::containsCompat(tTJSVariant *result,
+                                          tjs_int numparams,
+                                          tTJSVariant **param,
+                                          EmotePlayer *self) {
+        if(!self) {
+            return TJS_E_INVALIDOBJECT;
+        }
+        if(!result) {
+            return TJS_E_INVALIDPARAM;
+        }
+
+        if(numparams >= 3 && param[0] && param[1] && param[2]) {
+            *result = tTJSVariant(self->contains(
+                ttstr(*param[0]), param[1]->AsReal(), param[2]->AsReal()));
+            return TJS_S_OK;
+        }
+        if(numparams >= 2 && param[0] && param[1]) {
+            *result = tTJSVariant(
+                self->contains(param[0]->AsReal(), param[1]->AsReal()));
+            return TJS_S_OK;
+        }
+        return TJS_E_INVALIDPARAM;
+    }
+
+} // namespace motion

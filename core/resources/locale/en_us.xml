@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Locale lang="en_us">
+    <Item id="cancel" text="Cancel"/>
+    <Item id="retry" text="Retry"/>
+    <Item id="readonly_storage" text="Read-only external storage detected"/>
+    <Item id="cannot_create_preference" text="Can not create individual preference file."/>
+    <Item id="crash_report" text="Crash Report"/>
+    <Item id="crash_report_msg" text="Crash detected, send data (%d files) to help improving this app?"/>
+    <Item id="msgbox_yes" text="Yes"/>
+    <Item id="msgbox_no" text="No"/>
+    <Item id="msgbox_ok" text="OK"/>
+    <Item id="err_narrow_to_wide" text="Cannot convert given narrow string to wide string,&#10;Data could be corrupted or encrypted or wrong text encoding.&#10;Maybe you need xp3filter.tjs if data is encrypted,&#10;or use patch.tjs to specify correct encoding if text is not encoded in SHIFT-JIS"/>
+    <Item id="err_no_memory" text="Out of memory."/>
+    <Item id="err_occured" text="Error Occured"/>
+    <Item id="err_read_error" text="Read Error"/>
+    <Item id="err_not_xp3_archive" text="%1 is not valid XP3 archive. The data may be corrupted."/>
+    <Item id="err_cannot_suggest_graph_ext" text="%1 Cannot suggest extension name of this graphic. The data may lost or there has error in script."/>
+    <Item id="supported_opengl_extension" text="OpenGL Extensions(Only usable list):"/>
+    <Item id="startup_patch_fail" text="Patch fail, please update patch.tjs"/>
+    <Item id="browse_patch_lib" text="Patch Lib"/>
+</Locale>

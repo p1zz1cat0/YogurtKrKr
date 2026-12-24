@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Locale lang="zh_cn">
+    <Item id="cancel" text="取消"/>
+    <Item id="retry" text="重试"/>
+    <Item id="readonly_storage" text="发现只读的外部存储器"/>
+    <Item id="cannot_create_preference" text="无法创建配置"/>
+    <Item id="crash_report" text="崩溃报告"/>
+    <Item id="crash_report_msg" text="发现崩溃数据，发送数据（%d个文件）到服务器以助我们改进这个应用？"/>
+    <Item id="msgbox_yes" text="是"/>
+    <Item id="msgbox_no" text="否"/>
+    <Item id="msgbox_ok" text="确定"/>
+    <Item id="err_narrow_to_wide" text="无法转换字节字符为宽字符，可能数据被加密或损坏，也可能是使用了错误的文本编码。&#10;如果数据被加密，您可能需要xp3filter.tjs&#10;如果文本不是以SHIFT_JIS编码，需要用patch.tjs指定正确的编码格式。"/>
+    <Item id="err_no_memory" text="内存不足。"/>
+    <Item id="err_occured" text="发生错误"/>
+    <Item id="err_read_error" text="读取错误，数据或已损坏"/>
+    <Item id="err_not_xp3_archive" text="%1 不是有效的XP3包。数据或已损坏。"/>
+    <Item id="err_cannot_suggest_graph_ext" text="%1 无法加载此图片，可能是数据不完整或脚本错误"/>
+    <Item id="supported_opengl_extension" text="OpenGL扩展特性（仅列出当前可用的扩展）："/>
+    <Item id="startup_patch_fail" text="补丁失败，请更新patch.tjs"/>
+    <Item id="browse_patch_lib" text="浏览补丁库"/>
+</Locale>
