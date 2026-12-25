@@ -4975,9 +4975,12 @@ iTVPRenderManager *TVPGetSoftwareRenderManager() { // for province image process
     return mgr;
 }
 
-static class __tTVPSoftwareRenderManagerAutoReigster {
+// Register all renderers here. The linker drops an object file of a static
+// library when only its own static initializer uses it.
+static class __tTVPRenderManagerAutoRegister {
 public:
-    __tTVPSoftwareRenderManagerAutoReigster() {
+    __tTVPRenderManagerAutoRegister() {
         TVPRegisterRenderManager("software", TVPGetSoftwareRenderManager);
+        TVPRegisterRenderManager("opengl", TVPCreateOpenGLRenderManager);
     }
-} __tTVPSoftwareRenderManagerAutoReigster_instance;
+} __tTVPRenderManagerAutoRegister_instance;

@@ -130,9 +130,14 @@ static void TVPInitGLExtensionInfo() {
     if(*p)
         sTVPGLExtensions.emplace(p);
     IndividualConfigManager *cfgMgr = IndividualConfigManager::GetInstance();
+    // These extensions stay off unless the preference file sets them to 1.
+    static const std::unordered_set<std::string> offByDefault = {
+        "GL_EXT_shader_framebuffer_fetch", "GL_EXT_copy_image",
+        "GL_OES_copy_image", "GL_ARB_copy_image", "GL_NV_copy_image"
+    };
     for(const char *const *name = (&UsedGLExtInfo.NameBegin) + 1; *name;
         ++name) {
-        if(!cfgMgr->GetValue<int>(*name, 1)) {
+        if(!cfgMgr->GetValue<int>(*name, offByDefault.count(*name) ? 0 : 1)) {
 #ifndef _MSC_VER
             sTVPGLExtensions.erase(*name);
 #endif
@@ -5338,4 +5343,6 @@ public:
     }
 };
 
-REGISTER_RENDERMANAGER(TVPRenderManager_OpenGL, opengl);
+iTVPRenderManager *TVPCreateOpenGLRenderManager() {
+    return new TVPRenderManager_OpenGL();
+}

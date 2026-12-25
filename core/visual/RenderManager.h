@@ -299,14 +299,7 @@ public:
 
 void TVPRegisterRenderManager(const char *name, iTVPRenderManager *(*func)());
 
-#define REGISTER_RENDERMANAGER(MGR, NAME)                                      \
-    static iTVPRenderManager *__##MGR##Factory() { return new MGR(); }         \
-    static class __##MGR##AutoReigster {                                       \
-    public:                                                                    \
-        __##MGR##AutoReigster() {                                              \
-            TVPRegisterRenderManager(#NAME, __##MGR##Factory);                 \
-        }                                                                      \
-    } __##MGR##AutoReigster_instance;
+iTVPRenderManager *TVPCreateOpenGLRenderManager();
 
 iTVPRenderManager *TVPGetRenderManager();
 namespace TJS {

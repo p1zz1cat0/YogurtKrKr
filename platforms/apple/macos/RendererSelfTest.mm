@@ -5,6 +5,8 @@
 #include "RendererSelfTest/PresenterSubmitTest.h"
 #include "RendererSelfTest/SpatialStage.h"
 #include "IOSurfaceRingComponentTest.h"
+#include "RenderManager.h"
+#include "tjsString.h"
 
 #include <GLES2/gl2.h>
 
@@ -176,6 +178,16 @@ bool TestNativeFrameLimit(EngineWindow &window) {
         Expect(seconds > (kFrames - 2) / double(kLimit) && seconds < 1.0, kTest, "about 30 frames a second");
 }
 
+// The app selects this renderer for each game.
+bool TestLayerRenderer() {
+    constexpr const char *kTest = "layer renderer";
+    try {
+        return Expect(!TVPGetRenderManager(TJS_W("opengl"))->IsSoftware(), kTest, "the OpenGL renderer");
+    } catch (...) {
+        return Expect(false, kTest, "a registered OpenGL renderer");
+    }
+}
+
 // Ends the process when a test blocks. Set the result to true to stop it.
 std::shared_ptr<std::atomic_bool> StartWatchdog() {
     auto completed = std::make_shared<std::atomic_bool>(false);
@@ -202,6 +214,7 @@ int YoghourtRunRendererSelfTest() {
     @autoreleasepool {
         EngineWindow window;
         passed = window.open() &&
+            TestLayerRenderer() &&
             yoghourt_surface_relay::RunIOSurfaceRingComponentTest(
                 window.display, window.config, (__bridge void *)window.metalDevice()) &&
             RunPresenterSubmitTest(window.window.contentView, window.metalDevice()) &&
